@@ -8,6 +8,8 @@ export const calculateBalances = (entries = []) => {
 
   let totalCredit = 0;
   let totalDebit = 0;
+  let totalPaid = 0;
+  let totalSavingsPaid = 0;
   let totalAdjustment = 0;
 
   activeEntries.forEach((entry) => {
@@ -16,19 +18,36 @@ export const calculateBalances = (entries = []) => {
       totalCredit += amt;
     } else if (entry.entry_type === 'debit') {
       totalDebit += amt;
+      const isSavingsPayment =
+        entry.payment_method === 'Customer Savings' ||
+        entry.description?.startsWith('Savings Used for Bill Payment') ||
+        entry.notes?.includes('[SAVINGS_PAYMENT]');
+
+      if (isSavingsPayment) {
+        totalSavingsPaid += amt;
+      } else {
+        totalPaid += amt;
+      }
     } else if (entry.entry_type === 'adjustment') {
       totalAdjustment += amt;
     }
   });
 
-  const outstandingBalance = (totalCredit + totalAdjustment) - totalDebit;
+  const rawBalance = (totalCredit + totalAdjustment) - totalDebit;
+  const outstandingBalance = Math.max(0, rawBalance);
+  const advanceBalance = Math.max(0, -rawBalance);
+  const netReceivable = outstandingBalance - advanceBalance;
 
   return {
     totalCredit,
     totalDebit,
-    totalPaid: totalDebit,
+    totalPaid,
+    totalSavingsPaid,
     totalAdjustment,
+    rawBalance,
     outstandingBalance,
+    advanceBalance,
+    netReceivable,
   };
 };
 
@@ -85,6 +104,7 @@ export const ledgerApi = {
     const {
       searchQuery = '',
       entryType = 'all',
+      customerTypeId = 'all',
       startDate = '',
       endDate = '',
       showDeleted = false,
@@ -94,12 +114,85 @@ export const ledgerApi = {
 
     const isAllCustomers = !customerId || customerId === 'all';
 
+    // 1. Resolve customerTypeId filtering if specified
+    let matchingCustomerIds = null;
+    let typedActiveCount = 0;
+    if (customerTypeId && customerTypeId !== 'all') {
+      try {
+        const { data: typedCustomers } = await supabase
+          .from('customers')
+          .select('id, status, customer_type_id')
+          .eq('customer_type_id', customerTypeId);
+
+        matchingCustomerIds = (typedCustomers || []).map((c) => c.id);
+        typedActiveCount = (typedCustomers || []).filter((c) => c.status === 'active').length;
+      } catch (e) {
+        matchingCustomerIds = [];
+      }
+
+      // Check local associations fallback if schema cache was pending
+      try {
+        const raw = localStorage.getItem('sms_customer_type_associations');
+        if (raw) {
+          const map = JSON.parse(raw);
+          Object.entries(map).forEach(([cid, tid]) => {
+            if (tid === customerTypeId && !matchingCustomerIds.includes(cid)) {
+              matchingCustomerIds.push(cid);
+            }
+          });
+        }
+      } catch (e) {}
+
+      // If no customers belong to this type, return empty results and 0 balances
+      if (matchingCustomerIds.length === 0) {
+        return {
+          data: [],
+          count: 0,
+          error: null,
+          balances: {
+            totalCredit: 0,
+            totalDebit: 0,
+            totalPaid: 0,
+            totalSavingsPaid: 0,
+            totalAdjustment: 0,
+            rawBalance: 0,
+            outstandingBalance: 0,
+            advanceBalance: 0,
+            netReceivable: 0,
+            activeCustomerCount: 0,
+          },
+        };
+      }
+
+      // If viewing a specific customer that is NOT of this type, return empty
+      if (!isAllCustomers && !matchingCustomerIds.includes(customerId)) {
+        return {
+          data: [],
+          count: 0,
+          error: null,
+          balances: {
+            totalCredit: 0,
+            totalDebit: 0,
+            totalPaid: 0,
+            totalSavingsPaid: 0,
+            totalAdjustment: 0,
+            rawBalance: 0,
+            outstandingBalance: 0,
+            advanceBalance: 0,
+            netReceivable: 0,
+            activeCustomerCount: 0,
+          },
+        };
+      }
+    }
+
     let query = supabase
       .from('ledger_entries')
       .select(`
         *,
         customer:customers(
-          id, name, phone, email, status,
+          id, name, phone, email, status, customer_type_id,
+          customer_type:customer_types(id, name),
           account:customer_accounts(id, account_number, outstanding_balance, total_paid, total_credit, total_debit, status)
         )
       `, { count: 'exact' })
@@ -107,6 +200,8 @@ export const ledgerApi = {
 
     if (!isAllCustomers) {
       query = query.eq('customer_id', customerId);
+    } else if (matchingCustomerIds !== null) {
+      query = query.in('customer_id', matchingCustomerIds);
     }
 
     if (!showDeleted) {
@@ -135,16 +230,66 @@ export const ledgerApi = {
     const to = from + pageSize - 1;
     query = query.range(from, to);
 
-    const { data, count, error } = await query;
-    if (error) throw new Error(error.message);
+    let { data, count, error } = await query;
 
-    // Normalize customer account structure
+    // Resilient fallback if nested customer_types join isn't cached or supported in schema cache
+    if (error && (error.code === 'PGRST200' || error.message?.includes('customer_types') || error.message?.includes('customer_type'))) {
+      let fallbackQuery = supabase
+        .from('ledger_entries')
+        .select(`
+          *,
+          customer:customers(
+            id, name, phone, email, status, customer_type_id,
+            account:customer_accounts(id, account_number, outstanding_balance, total_paid, total_credit, total_debit, status)
+          )
+        `, { count: 'exact' })
+        .order('created_at', { ascending: false });
+
+      if (!isAllCustomers) {
+        fallbackQuery = fallbackQuery.eq('customer_id', customerId);
+      } else if (matchingCustomerIds !== null) {
+        fallbackQuery = fallbackQuery.in('customer_id', matchingCustomerIds);
+      }
+
+      if (!showDeleted) {
+        fallbackQuery = fallbackQuery.eq('is_deleted', false);
+      }
+
+      if (entryType && entryType !== 'all') {
+        fallbackQuery = fallbackQuery.eq('entry_type', entryType);
+      }
+
+      if (startDate) {
+        fallbackQuery = fallbackQuery.gte('created_at', `${startDate}T00:00:00Z`);
+      }
+
+      if (endDate) {
+        fallbackQuery = fallbackQuery.lte('created_at', `${endDate}T23:59:59Z`);
+      }
+
+      if (searchQuery && searchQuery.trim()) {
+        fallbackQuery = fallbackQuery.or(
+          `description.ilike.%${searchQuery}%,reference_no.ilike.%${searchQuery}%,notes.ilike.%${searchQuery}%,payment_method.ilike.%${searchQuery}%`
+        );
+      }
+
+      fallbackQuery = fallbackQuery.range(from, to);
+      const fallbackRes = await fallbackQuery;
+      if (fallbackRes.error) throw new Error(fallbackRes.error.message);
+      data = fallbackRes.data;
+      count = fallbackRes.count;
+    } else if (error) {
+      throw new Error(error.message);
+    }
+
+    // Normalize customer account and customer type structure
     const normalizedData = (data || []).map((entry) => {
-      const cust = entry.customer;
+      const cust = Array.isArray(entry.customer) ? entry.customer[0] : entry.customer;
       const acc = cust?.account ? (Array.isArray(cust.account) ? cust.account[0] : cust.account) : null;
+      const type = cust?.customer_type ? (Array.isArray(cust.customer_type) ? cust.customer_type[0] : cust.customer_type) : null;
       return {
         ...entry,
-        customer: cust ? { ...cust, account: acc } : null,
+        customer: cust ? { ...cust, account: acc, customer_type: type } : null,
       };
     });
 
@@ -156,44 +301,90 @@ export const ledgerApi = {
       try {
         const { data: acc } = await supabase
           .from('customer_accounts')
-          .select('outstanding_balance, total_paid, total_credit, total_debit')
+          .select('outstanding_balance, advance_balance, total_paid, total_credit, total_debit')
           .eq('customer_id', customerId)
           .maybeSingle();
 
         if (acc) {
+          const raw = Number(acc.total_credit || 0) - Number(acc.total_debit || 0);
+          let out = 0;
+          let adv = 0;
+          if (acc.advance_balance !== undefined && acc.advance_balance !== null) {
+            out = Math.max(0, Number(acc.outstanding_balance || 0));
+            adv = Math.max(0, Number(acc.advance_balance || 0));
+          } else {
+            out = Math.max(0, raw);
+            adv = Math.max(0, -raw);
+          }
+
           balances = {
             totalCredit: Number(acc.total_credit || 0),
             totalDebit: Number(acc.total_debit || 0),
-            totalPaid: Number(acc.total_paid || acc.total_debit || 0),
+            totalPaid: Number(acc.total_paid !== undefined && acc.total_paid !== null ? acc.total_paid : balances.totalPaid),
+            totalSavingsPaid: balances.totalSavingsPaid || 0,
             totalAdjustment: 0,
-            outstandingBalance: Number(acc.outstanding_balance || 0),
+            rawBalance: raw,
+            outstandingBalance: out,
+            advanceBalance: adv,
+            netReceivable: out - adv,
           };
         }
       } catch (e) {
         console.warn('Error fetching customer account authoritative balance:', e.message);
       }
     } else {
-      // If viewing All Customers, compute aggregate stats across all accounts
+      // If viewing All Customers, compute aggregate stats across all accounts:
+      // Customer A's credit MUST NEVER reduce Customer B's outstanding dues.
       try {
-        const { data: accountsData } = await supabase.from('customer_accounts').select('outstanding_balance, total_credit, total_debit');
-        const { count: activeCount } = await supabase.from('customers').select('*', { count: 'exact', head: true }).eq('status', 'active');
+        let accQuery = supabase
+          .from('customer_accounts')
+          .select('outstanding_balance, advance_balance, total_paid, total_credit, total_debit, customer_id');
+
+        if (matchingCustomerIds !== null) {
+          accQuery = accQuery.in('customer_id', matchingCustomerIds);
+        }
+
+        const { data: accountsData } = await accQuery;
+        let activeCount = typedActiveCount;
+        if (matchingCustomerIds === null) {
+          const { count } = await supabase.from('customers').select('*', { count: 'exact', head: true }).eq('status', 'active');
+          activeCount = count;
+        }
 
         let globalOutstanding = 0;
+        let globalAdvance = 0;
         let globalCredit = 0;
         let globalDebit = 0;
+        let globalPaid = 0;
 
         (accountsData || []).forEach((acc) => {
-          globalOutstanding += Number(acc.outstanding_balance || 0);
+          const raw = Number(acc.total_credit || 0) - Number(acc.total_debit || 0);
+          let out = 0;
+          let adv = 0;
+          if (acc.advance_balance !== undefined && acc.advance_balance !== null) {
+            out = Math.max(0, Number(acc.outstanding_balance || 0));
+            adv = Math.max(0, Number(acc.advance_balance || 0));
+          } else {
+            out = Math.max(0, raw);
+            adv = Math.max(0, -raw);
+          }
+
+          globalOutstanding += out;
+          globalAdvance += adv;
           globalCredit += Number(acc.total_credit || 0);
           globalDebit += Number(acc.total_debit || 0);
+          globalPaid += Number(acc.total_paid !== undefined && acc.total_paid !== null ? acc.total_paid : acc.total_debit || 0);
         });
 
         balances = {
           totalCredit: globalCredit,
           totalDebit: globalDebit,
-          totalPaid: globalDebit,
+          totalPaid: globalPaid,
+          totalSavingsPaid: balances.totalSavingsPaid || 0,
           totalAdjustment: 0,
           outstandingBalance: globalOutstanding,
+          advanceBalance: globalAdvance,
+          netReceivable: globalOutstanding - globalAdvance,
           activeCustomerCount: activeCount || 0,
         };
       } catch (e) {

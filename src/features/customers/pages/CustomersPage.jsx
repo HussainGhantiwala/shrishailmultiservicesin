@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../../context/AuthContext';
 import { useToast } from '../../../context/ToastContext';
 import { customerApi } from '../../../services/api/customers';
-import { Plus, Eye, Edit3, Shield, Lock, CreditCard, UserCheck, ShieldAlert, KeyRound } from 'lucide-react';
+import { Plus, Eye, Edit3, Trash2, Shield, Lock, CreditCard, UserCheck, ShieldAlert, KeyRound, PiggyBank, Wallet, Receipt, Printer, Tag } from 'lucide-react';
 import PageHeader from '../../../components/common/PageHeader';
 import Button from '../../../components/common/Button';
 import SearchBar from '../../../components/common/SearchBar';
@@ -12,7 +12,14 @@ import Card from '../../../components/common/Card';
 import StatCard from '../../../components/common/StatCard';
 import CustomerFormModal from '../components/CustomerFormModal';
 import CustomerDetailModal from '../components/CustomerDetailModal';
+import CustomerDeleteModal from '../components/CustomerDeleteModal';
 import EnableLoginModal from '../components/EnableLoginModal';
+import CustomerTypeModal from '../../../components/portal/CustomerTypeModal';
+import PayCustomerBillModal from '../../../components/portal/PayCustomerBillModal';
+import ReceiptShareModal from '../../../components/common/ReceiptShareModal';
+import PrintStatementModal from '../../../components/portal/PrintStatementModal';
+import { customerTypesApi } from '../../../services/api/customerTypes';
+import { supabase } from '../../../lib/supabase';
 import { formatRupees } from '../../../utils/currency';
 import { formatDate } from '../../../utils/date';
 
@@ -24,6 +31,9 @@ export default function CustomersPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [customerTypes, setCustomerTypes] = useState([]);
+  const [customerTypeFilter, setCustomerTypeFilter] = useState('all');
+  const [isTypeModalOpen, setIsTypeModalOpen] = useState(false);
 
   // Modals state
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
@@ -33,10 +43,35 @@ export default function CustomersPage() {
   const [enableLoginTarget, setEnableLoginTarget] = useState(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Permanent Delete Modal state
+  const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
+  const [customerToDelete, setCustomerToDelete] = useState(null);
+  const [isDeletingCustomer, setIsDeletingCustomer] = useState(false);
+
+  // Print Statement state
+  const [isPrintStatementModalOpen, setIsPrintStatementModalOpen] = useState(false);
+  const [printStatementCustomer, setPrintStatementCustomer] = useState(null);
+
+  // Bill payment & receipt states
+  const [isPayBillModalOpen, setIsPayBillModalOpen] = useState(false);
+  const [payBillTargetCustomer, setPayBillTargetCustomer] = useState(null);
+  const [receiptTarget, setReceiptTarget] = useState(null);
+  const [isReceiptModalOpen, setIsReceiptModalOpen] = useState(false);
+  const [isNewReceipt, setIsNewReceipt] = useState(false);
+
+  const fetchCustomerTypes = async () => {
+    try {
+      const res = await customerTypesApi.getCustomerTypes({ activeOnly: false });
+      setCustomerTypes(res.data || []);
+    } catch (e) {
+      console.warn('Failed to load customer types in directory:', e);
+    }
+  };
+
   const fetchCustomers = async () => {
     setLoading(true);
     try {
-      const res = await customerApi.getCustomers(search, statusFilter);
+      const res = await customerApi.getCustomers(search, statusFilter, customerTypeFilter);
       setCustomers(res.data || []);
     } catch (err) {
       toast.error(err.message || 'Failed to fetch customers');
@@ -47,7 +82,20 @@ export default function CustomersPage() {
 
   useEffect(() => {
     fetchCustomers();
-  }, [search, statusFilter]);
+  }, [search, statusFilter, customerTypeFilter]);
+
+  useEffect(() => {
+    fetchCustomerTypes();
+
+    const channel = customerTypesApi.subscribeToChanges(() => {
+      fetchCustomerTypes();
+      fetchCustomers();
+    });
+
+    return () => {
+      if (channel) supabase.removeChannel(channel);
+    };
+  }, []);
 
   const handleCreateOrUpdate = async (formData) => {
     setSubmitting(true);
@@ -59,9 +107,35 @@ export default function CustomersPage() {
         await customerApi.createCustomer(formData, user);
         toast.success('Customer registered & initial ledger account created.');
       }
-      fetchCustomers();
+      await fetchCustomers();
+      setIsFormModalOpen(false);
+      setCustomerToEdit(null);
+    } catch (err) {
+      console.error('Customer form submit failed:', err);
+      toast.error(err.message || 'Failed to save customer');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handlePermanentDelete = async (customerId) => {
+    if (!customerId) return;
+    setIsDeletingCustomer(true);
+    try {
+      await customerApi.deleteCustomerPermanently(customerId);
+      toast.success('Customer permanently deleted successfully.');
+      setIsDeleteModalOpen(false);
+      setCustomerToDelete(null);
+      if (selectedCustomer?.id === customerId) {
+        setIsDetailModalOpen(false);
+        setSelectedCustomer(null);
+      }
+      await fetchCustomers();
+    } catch (err) {
+      console.error('Permanent customer delete failed:', err);
+      toast.error(err.message || 'Unable to permanently delete this customer.');
+    } finally {
+      setIsDeletingCustomer(false);
     }
   };
 
@@ -91,6 +165,26 @@ export default function CustomersPage() {
     }
   };
 
+  const handleBillPaymentSuccess = async (billResult, customer) => {
+    await fetchCustomers();
+
+    setReceiptTarget({
+      entry: {
+        id: billResult.savings_transaction_id || billResult.ledger_entry_id,
+        description: billResult.description,
+        amount: billResult.bill_amount,
+        reference_no: billResult.reference_number,
+      },
+      customer,
+      isBillReceipt: true,
+      billPaymentData: billResult,
+      outstandingBalance: billResult.outstanding_balance,
+      savingsBalance: billResult.savings_balance,
+    });
+    setIsNewReceipt(true);
+    setIsReceiptModalOpen(true);
+  };
+
   // ------------------------------------------------------------
   // STEP 11: CUSTOMER PORTAL VIEW (Read-Only Customer Account View)
   // ------------------------------------------------------------
@@ -115,15 +209,33 @@ export default function CustomersPage() {
         <PageHeader
           title={`Welcome back, ${ownCustomer.name || 'Valued Customer'}!`}
           description="View your active business account details, total settlements, and balance statements."
+          actions={
+            <Button
+              variant="secondary"
+              icon={Printer}
+              onClick={() => {
+                setPrintStatementCustomer(ownCustomer);
+                setIsPrintStatementModalOpen(true);
+              }}
+            >
+              Print Statement
+            </Button>
+          }
         />
 
-        {/* Account Cards */}
+        {/* Account Cards (Independent Outstanding and Savings Systems) */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <StatCard
-            title="Outstanding Balance"
+            title="Outstanding Dues"
             value={formatRupees(ownCustomer.account?.outstanding_balance || 0)}
-            subtitle="Net Pending Dues"
+            subtitle="Pending Dues (Lending Book)"
             iconBg="bg-rose-50 text-rose-600"
+          />
+          <StatCard
+            title="Customer Savings"
+            value={formatRupees(ownCustomer.savings_account?.savings_balance || 0)}
+            subtitle="Secure Savings (Savings Book)"
+            iconBg="bg-teal-50 text-teal-700"
           />
           <StatCard
             title="Total Payments Received"
@@ -136,12 +248,6 @@ export default function CustomersPage() {
             value={ownCustomer.account?.account_number || 'ACC-1001'}
             subtitle="Unique Account ID"
             iconBg="bg-blue-50 text-blue-600"
-          />
-          <StatCard
-            title="Total Amount Given"
-            value={formatRupees(ownCustomer.account?.total_credit || 0)}
-            subtitle="Cumulative Credit / Services"
-            iconBg="bg-purple-50 text-purple-600"
           />
         </div>
 
@@ -162,10 +268,22 @@ export default function CustomersPage() {
             </div>
             <div>
               <span className="text-slate-500 font-medium">Address:</span>
-              <div className="font-medium text-slate-800 mt-0.5">{ownCustomer.address || 'Solapur Road, MIDC'}</div>
+              <div className="font-medium text-slate-800 mt-0.5">{ownCustomer.address || 'Not specified'}</div>
             </div>
           </div>
         </Card>
+
+        {/* Print Statement Modal */}
+        <PrintStatementModal
+          isOpen={isPrintStatementModalOpen}
+          onClose={() => {
+            setIsPrintStatementModalOpen(false);
+            setPrintStatementCustomer(null);
+          }}
+          customer={printStatementCustomer || ownCustomer}
+          customers={[ownCustomer]}
+          initialStatementType="lending"
+        />
       </div>
     );
   }
@@ -186,15 +304,57 @@ export default function CustomersPage() {
     },
     { header: 'Account No', accessorKey: 'account', render: (row) => <span className="font-mono font-semibold text-slate-700">{row.account?.account_number || 'ACC-1001'}</span> },
     { header: 'Phone Number', accessorKey: 'phone', className: 'font-mono' },
+    {
+      header: 'Customer Type',
+      accessorKey: 'customer_type',
+      render: (row) => (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-blue-50 text-blue-700 border border-blue-200 whitespace-nowrap">
+          <Tag className="w-3 h-3 text-brand-primary shrink-0" />
+          {row.customer_type?.name || 'Unassigned'}
+        </span>
+      ),
+    },
     { header: 'Reg Date', accessorKey: 'created_at', render: (row) => <span className="font-mono text-slate-600">{formatDate(row.created_at)}</span> },
     {
-      header: 'Outstanding Balance',
+      header: 'Outstanding Dues',
       accessorKey: 'account',
       align: 'right',
       render: (row) => {
-        const bal = row.account?.outstanding_balance || 0;
+        const raw = (Number(row.account?.total_credit || 0)) - (Number(row.account?.total_debit || 0));
+        const bal = row.account?.advance_balance !== undefined && row.account?.advance_balance !== null
+          ? Math.max(0, Number(row.account?.outstanding_balance || 0))
+          : Math.max(0, raw);
         return (
-          <span className={`font-bold ${bal > 0 ? 'text-rose-600' : 'text-slate-900'}`}>
+          <span className={`font-bold font-mono ${bal > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+            {bal > 0 ? formatRupees(bal) : '-'}
+          </span>
+        );
+      },
+    },
+    {
+      header: 'Customer Advance',
+      accessorKey: 'account',
+      align: 'right',
+      render: (row) => {
+        const raw = (Number(row.account?.total_credit || 0)) - (Number(row.account?.total_debit || 0));
+        const adv = row.account?.advance_balance !== undefined && row.account?.advance_balance !== null
+          ? Math.max(0, Number(row.account?.advance_balance || 0))
+          : Math.max(0, -raw);
+        return (
+          <span className={`font-bold font-mono ${adv > 0 ? 'text-emerald-700' : 'text-slate-400'}`}>
+            {adv > 0 ? `+${formatRupees(adv)}` : '-'}
+          </span>
+        );
+      },
+    },
+    {
+      header: 'Savings Balance',
+      accessorKey: 'savings_account',
+      align: 'right',
+      render: (row) => {
+        const bal = row.savings_account?.savings_balance || 0;
+        return (
+          <span className="font-bold text-emerald-700 font-mono">
             {formatRupees(bal)}
           </span>
         );
@@ -225,6 +385,19 @@ export default function CustomersPage() {
       align: 'right',
       render: (row) => (
         <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
+          {canManageCustomers && (
+            <button
+              onClick={() => {
+                setPayBillTargetCustomer(row);
+                setIsPayBillModalOpen(true);
+              }}
+              className="p-1 rounded text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50 font-bold text-[10px] flex items-center gap-0.5"
+              title="Pay Customer Bill"
+            >
+              <Receipt className="w-3.5 h-3.5" /> Pay Bill
+            </button>
+          )}
+
           {row.status === 'pending_approval' && (
             <button
               onClick={() => handleStatusChange(row.id, 'active')}
@@ -244,6 +417,17 @@ export default function CustomersPage() {
               <Shield className="w-3.5 h-3.5" /> Enable Login
             </button>
           )}
+
+          <button
+            onClick={() => {
+              setPrintStatementCustomer(row);
+              setIsPrintStatementModalOpen(true);
+            }}
+            className="p-1 rounded text-slate-500 hover:text-brand-primary hover:bg-slate-100"
+            title="Print Statement"
+          >
+            <Printer className="w-4 h-4" />
+          </button>
 
           <button
             onClick={() => {
@@ -268,6 +452,19 @@ export default function CustomersPage() {
               <Edit3 className="w-4 h-4" />
             </button>
           )}
+
+          {isAdmin && (
+            <button
+              onClick={() => {
+                setCustomerToDelete(row);
+                setIsDeleteModalOpen(true);
+              }}
+              className="p-1 rounded text-rose-500 hover:text-rose-700 hover:bg-rose-50 transition-colors"
+              title="Permanently Delete Customer"
+            >
+              <Trash2 className="w-4 h-4" />
+            </button>
+          )}
         </div>
       ),
     },
@@ -281,35 +478,88 @@ export default function CustomersPage() {
         description="Register customers, review pending approval accounts, enable portal logins, and monitor customer accounts."
         actions={
           canManageCustomers && (
-            <Button
-              icon={Plus}
-              onClick={() => {
-                setCustomerToEdit(null);
-                setIsFormModalOpen(true);
-              }}
-            >
-              Add New Customer
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                icon={Printer}
+                onClick={() => {
+                  setPrintStatementCustomer(null);
+                  setIsPrintStatementModalOpen(true);
+                }}
+                className="border-slate-200 text-slate-700 hover:bg-slate-50"
+              >
+                Print Statement
+              </Button>
+              <Button
+                variant="secondary"
+                icon={Receipt}
+                onClick={() => {
+                  setPayBillTargetCustomer(null);
+                  setIsPayBillModalOpen(true);
+                }}
+                className="border-emerald-200 text-emerald-700 hover:bg-emerald-50 font-bold"
+              >
+                Pay Customer Bill
+              </Button>
+              {isAdmin && (
+                <Button
+                  variant="secondary"
+                  icon={Tag}
+                  onClick={() => setIsTypeModalOpen(true)}
+                  className="border-blue-200 text-blue-700 hover:bg-blue-50 font-semibold"
+                  title="Add / Manage Customer Types"
+                >
+                  Customer Types
+                </Button>
+              )}
+              <Button
+                icon={Plus}
+                onClick={() => {
+                  setCustomerToEdit(null);
+                  setIsFormModalOpen(true);
+                }}
+              >
+                Add New Customer
+              </Button>
+            </div>
           )
         }
       />
 
       {/* Filter & Search Bar */}
-      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-col sm:flex-row gap-3 items-center justify-between">
-        <SearchBar value={search} onChange={setSearch} placeholder="Search by customer name, phone, GST..." />
-        <div className="flex items-center gap-2 w-full sm:w-auto justify-end text-xs text-slate-600">
-          <span className="font-semibold">Filter Status:</span>
-          <select
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-            className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1 text-xs focus:outline-none capitalize font-medium text-slate-700"
-          >
-            <option value="all">All Statuses</option>
-            <option value="pending_approval">Pending Approval Only</option>
-            <option value="active">Active Only</option>
-            <option value="inactive">Inactive Only</option>
-            <option value="blocked">Blocked Only</option>
-          </select>
+      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-col md:flex-row gap-3 items-center justify-between">
+        <SearchBar value={search} onChange={setSearch} placeholder="Search by customer name, type (Farmer, etc.), phone, GST..." className="w-full md:max-w-md" />
+        <div className="flex flex-wrap items-center gap-3 w-full md:w-auto justify-end text-xs text-slate-600">
+          <div className="flex items-center gap-1.5">
+            <span className="font-semibold text-slate-700 whitespace-nowrap">Customer Type:</span>
+            <select
+              value={customerTypeFilter}
+              onChange={(e) => setCustomerTypeFilter(e.target.value)}
+              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1 text-xs focus:outline-none font-semibold text-slate-700"
+            >
+              <option value="all">All Customer Types</option>
+              {customerTypes.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name} {!t.is_active ? '(Inactive)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <span className="font-semibold text-slate-700 whitespace-nowrap">Status:</span>
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1 text-xs focus:outline-none capitalize font-medium text-slate-700"
+            >
+              <option value="all">All Statuses</option>
+              <option value="pending_approval">Pending Approval Only</option>
+              <option value="active">Active Only</option>
+              <option value="inactive">Inactive Only</option>
+              <option value="blocked">Blocked Only</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -346,7 +596,48 @@ export default function CustomersPage() {
         customer={selectedCustomer}
         onStatusChange={handleStatusChange}
         onToggleLogin={handleToggleLogin}
+        onPayBill={(cust) => {
+          setPayBillTargetCustomer(cust);
+          setIsPayBillModalOpen(true);
+        }}
       />
+
+      {/* Pay Customer Bill Modal */}
+      <PayCustomerBillModal
+        isOpen={isPayBillModalOpen}
+        onClose={() => {
+          setIsPayBillModalOpen(false);
+          setPayBillTargetCustomer(null);
+        }}
+        customers={customers}
+        selectedCustomerId={payBillTargetCustomer?.id}
+        onSuccess={handleBillPaymentSuccess}
+      />
+
+      {/* Receipt Share Modal */}
+      {receiptTarget && (
+        <ReceiptShareModal
+          isOpen={isReceiptModalOpen}
+          onClose={() => {
+            setIsReceiptModalOpen(false);
+            setReceiptTarget(null);
+            setIsNewReceipt(false);
+          }}
+          entry={receiptTarget.entry}
+          customer={receiptTarget.customer}
+          outstandingBalance={receiptTarget.outstandingBalance}
+          savingsBalance={receiptTarget.savingsBalance}
+          isSavingsReceipt={receiptTarget.isSavingsReceipt}
+          isBillReceipt={receiptTarget.isBillReceipt}
+          billPaymentData={receiptTarget.billPaymentData}
+          isNewEntry={isNewReceipt}
+          onCustomerUpdated={(updatedCust) => {
+            setCustomers((prev) =>
+              prev.map((c) => (c.id === updatedCust.id ? { ...c, ...updatedCust } : c))
+            );
+          }}
+        />
+      )}
 
       {/* Enable Login Modal */}
       <EnableLoginModal
@@ -354,6 +645,43 @@ export default function CustomersPage() {
         onClose={() => setEnableLoginTarget(null)}
         customer={enableLoginTarget}
         onSuccess={fetchCustomers}
+      />
+
+      {/* Print Statement Modal */}
+      <PrintStatementModal
+        isOpen={isPrintStatementModalOpen}
+        onClose={() => {
+          setIsPrintStatementModalOpen(false);
+          setPrintStatementCustomer(null);
+        }}
+        customer={printStatementCustomer}
+        customers={customers}
+        initialStatementType="lending"
+      />
+
+      {/* Admin Customer Type Modal */}
+      <CustomerTypeModal
+        isOpen={isTypeModalOpen}
+        onClose={() => setIsTypeModalOpen(false)}
+        onSuccess={() => {
+          fetchCustomerTypes();
+          fetchCustomers();
+        }}
+        currentUser={user}
+      />
+
+      {/* Permanent Delete Modal */}
+      <CustomerDeleteModal
+        isOpen={isDeleteModalOpen}
+        onClose={() => {
+          if (!isDeletingCustomer) {
+            setIsDeleteModalOpen(false);
+            setCustomerToDelete(null);
+          }
+        }}
+        customer={customerToDelete}
+        onConfirmDelete={handlePermanentDelete}
+        isDeleting={isDeletingCustomer}
       />
     </div>
   );
